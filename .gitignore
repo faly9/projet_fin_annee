@@ -1,0 +1,135 @@
+
+# ==========================================
+# SMART FIREWALL - .gitignore
+# ==========================================
+
+# --- Python ---
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.egg
+*.egg-info/
+dist/
+build/
+.eggs/
+wheels/
+pip-wheel-metadata/
+
+# --- Environnements virtuels ---
+.venv/
+venv/
+env/
+ENV/
+
+# --- Variables d'environnement et secrets ---
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.crt
+secrets/
+credentials/
+
+# --- IDE et éditeurs ---
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+
+# --- Logs ---
+*.log
+logs/
+log/
+*.log.*
+
+# --- Base de données ---
+*.db
+*.sqlite
+*.sqlite3
+database/
+databases/
+
+# --- Fichiers temporaires ---
+*.tmp
+*.temp
+*.bak
+*.old
+*.orig
+.cache/
+tmp/
+temp/
+
+# --- Tests et couverture ---
+.pytest_cache/
+.coverage
+.coverage.*
+htmlcov/
+.tox/
+.nox/
+coverage.xml
+test-results/
+
+# --- FastAPI / Uvicorn ---
+uvicorn.log
+
+# --- Machine Learning ---
+*.joblib
+*.pkl
+*.pickle
+*.h5
+*.model
+*.onnx
+*.pt
+*.pth
+*.keras
+mlruns/
+wandb/
+runs/
+artifacts/
+
+# --- Dataset ---
+datasets/
+dataset/
+data/raw/
+data/processed/
+*.csv
+*.parquet
+*.arff
+
+# --- Captures réseau ---
+*.pcap
+*.pcapng
+captures/
+capture/
+*.cap
+
+# --- Firewall / état système ---
+*.pid
+*.sock
+firewall_state.json
+iptables_backup*
+ipset_backup*
+
+# --- Fichiers générés ---
+generated/
+output/
+outputs/
+
+# --- Documentation générée ---
+site/
+public/build/
+
+# --- Node.js (si interface Web) ---
+node_modules/
+npm-debug.log*
+yarn-debug.log*
+pnpm-debug.log*
+
+# --- Système ---
+.Trash-*
+$RECYCLE.BIN/
