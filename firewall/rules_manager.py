@@ -18,6 +18,7 @@ from firewall.firewall_engine_2 import (
     arreter_gestionnaire_expiration,
     FirewallError,
 )
+from firewall.log_collector import afficher_evenements, suivre_journal_noyau
 
 
 def demander_scope():
@@ -91,6 +92,8 @@ def menu():
 10. Réinitialiser les règles du projet
 11. Afficher les règles temporaires
 12. Détecter les interfaces réseau
+13. Démarrer l'auto-apprentissage depuis les logs noyau
+14. Afficher les événements appris
 
 0. Quitter
 """)
@@ -190,6 +193,17 @@ def menu():
 
                 elif choice == "12":
                     afficher_interfaces()
+
+                elif choice == "13":
+                    try:
+                        suivre_journal_noyau()
+                    except KeyboardInterrupt:
+                        print("\nAuto-apprentissage arrêté.")
+                    except RuntimeError as exc:
+                        print(f"Erreur de collecte : {exc}")
+
+                elif choice == "14":
+                    afficher_evenements()
 
                 elif choice == "0":
                     print("Fin du programme.")

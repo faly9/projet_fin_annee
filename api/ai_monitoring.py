@@ -26,7 +26,7 @@ router = APIRouter(
 DB_PATH = Path(
     os.getenv(
         "SMART_FW_AI_DB_PATH",
-        "/home/faly/intelligent-firewall/data/firewall.db"
+        str(Path(__file__).resolve().parent.parent / "intelligent-firewall" / "data" / "firewall.db")
     )
 ).expanduser().resolve()
 
@@ -114,7 +114,7 @@ def get_ai_monitoring():
             )
         }
         training = {"status": "not_instrumented", "last_run": None}
-        learning_progress = {"status": "unknown", "new_usable_examples": 0, "minimum_examples": 60}
+        learning_progress = {"status": "unknown", "new_usable_examples": 0, "eligible_blocks": 0, "minimum_examples": 5}
         if "learning_state" in tables:
             state = {
                 row["name"]: row["value"] for row in connection.execute(
@@ -124,15 +124,27 @@ def get_ai_monitoring():
             learning_progress = {
                 "status": state.get("service_status", "waiting"),
                 "new_usable_examples": int(state.get("new_usable_examples", 0)),
-                "minimum_examples": int(state.get("minimum_examples", 60)),
+                "eligible_blocks": int(state.get("eligible_blocks", 0)),
+                "minimum_examples": int(state.get("minimum_examples", 5)),
             }
         if "training_runs" in tables:
             last_run = connection.execute(
                 "SELECT * FROM training_runs ORDER BY id DESC LIMIT 1"
             ).fetchone()
+            run_counts = connection.execute("""
+                SELECT COUNT(*) AS total,
+                       SUM(CASE WHEN status='success' THEN 1 ELSE 0 END) AS successful,
+                       SUM(CASE WHEN status='failed' THEN 1 ELSE 0 END) AS failed,
+                       SUM(CASE WHEN status='rejected' THEN 1 ELSE 0 END) AS rejected
+                FROM training_runs
+            """).fetchone()
             training = {
                 "status": last_run["status"] if last_run else "waiting",
                 "last_run": dict(last_run) if last_run else None,
+                "total_runs": run_counts["total"] or 0,
+                "successful_runs": run_counts["successful"] or 0,
+                "failed_runs": run_counts["failed"] or 0,
+                "rejected_runs": run_counts["rejected"] or 0,
             }
 
         return {
@@ -186,6 +198,7 @@ def get_ai_events(
                 e.risk_score,
                 e.risk_reason,
                 e.detection_type,
+                e.detail,
                 f.validated_label,
                 f.comment,
                 f.validated_at

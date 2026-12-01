@@ -829,6 +829,36 @@ def bloquer_ip(
     )
 
 
+def verifier_blocage_ip(
+    address,
+    interface_entree=None,
+    interface_sortie=None,
+    scope="forward",
+):
+    """Confirme que les règles DROP existent et sont branchées dans iptables."""
+    ip = _validate_ipv4(address)
+    in_if = _validate_interface(interface_entree)
+    out_if = _validate_interface(interface_sortie)
+    chains = _chains_for_scope(scope)
+
+    for chain in chains:
+        if out_if and chain == CHAIN_INPUT:
+            continue
+        if not _chain_exists(chain):
+            return False
+        parent = "INPUT" if chain == CHAIN_INPUT else "FORWARD"
+        if not _rule_exists(parent, ["-j", chain]):
+            return False
+        match = _make_match(
+            ip=ip,
+            interface_in=in_if,
+            interface_out=out_if if chain == CHAIN_FORWARD else None,
+        )
+        if not _rule_exists(chain, _drop_rule(match)):
+            return False
+    return bool(chains)
+
+
 def debloquer_ip(
     address,
     interface_entree=None,

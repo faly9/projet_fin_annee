@@ -3,6 +3,8 @@ import os
 import json
 import sqlite3
 import secrets
+import logging
+import math
 from contextlib import contextmanager
 
 from pathlib import Path
@@ -35,8 +37,24 @@ DB_PATH = Path(
 )
 
 API_KEY = os.getenv("SMART_FW_API_KEY", "")
+logger = logging.getLogger(__name__)
 
 RISK_THRESHOLD = 80
+DEFAULT_LEARNING_THRESHOLD = 5
+LEARNING_FEATURES = (
+    "Destination Port", "Flow Duration", "Total Fwd Packets",
+    "Total Backward Packets", "Total Length of Fwd Packets",
+    "Total Length of Bwd Packets", "Flow Bytes/s", "Flow Packets/s",
+    "SYN Flag Count", "ACK Flag Count", "RST Flag Count", "FIN Flag Count",
+    "Down/Up Ratio", "Average Packet Size", "Packet Length Mean",
+    "Fwd Packet Length Max", "Bwd Packet Length Max", "Flow IAT Mean",
+    "Flow IAT Std", "Init_Win_bytes_forward", "Init_Win_bytes_backward",
+    "act_data_pkt_fwd", "min_seg_size_forward",
+)
+LEARNING_LABELS = {
+    "BOTNET", "DDOS", "DOS", "FTP_BRUTE_FORCE", "INFILTRATION",
+    "PORTSCAN", "SSH_BRUTE_FORCE", "WEB_ATTACK",
+}
 
 PROTECTED_IPS = {
     ip.strip()
@@ -45,11 +63,6 @@ PROTECTED_IPS = {
         "127.0.0.1,192.168.20.1,192.168.30.1"
     ).split(",")
     if ip.strip()
-}
-
-TRAINING_LABELS = {
-    "BENIGN", "BOTNET", "BRUTE_FORCE", "DDOS", "DOS", "FTP_BRUTE_FORCE",
-    "INFILTRATION", "PORTSCAN", "SSH_BRUTE_FORCE", "WEB_ATTACK",
 }
 
 router = APIRouter(
@@ -119,7 +132,8 @@ def init_ai_database():
                 confirmed_label TEXT,
 
                 firewall_result TEXT,
-                blockable INTEGER NOT NULL DEFAULT 1
+                blockable INTEGER NOT NULL DEFAULT 1,
+                event_id INTEGER
 
             )
         """)
@@ -127,6 +141,10 @@ def init_ai_database():
         alert_columns = {row["name"] for row in conn.execute("PRAGMA table_info(security_alerts)")}
         if "blockable" not in alert_columns:
             conn.execute("ALTER TABLE security_alerts ADD COLUMN blockable INTEGER NOT NULL DEFAULT 1")
+        if "event_id" not in alert_columns:
+            conn.execute("ALTER TABLE security_alerts ADD COLUMN event_id INTEGER")
+        if "previously_blocked" not in alert_columns:
+            conn.execute("ALTER TABLE security_alerts ADD COLUMN previously_blocked INTEGER NOT NULL DEFAULT 0")
 
         conn.execute("""
             CREATE INDEX IF NOT EXISTS
@@ -163,16 +181,52 @@ def init_ai_database():
         if "comment" not in columns:
             conn.execute("ALTER TABLE learning_feedback ADD COLUMN comment TEXT")
         conn.execute("""
+            CREATE TABLE IF NOT EXISTS successful_blocks (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                alert_id INTEGER NOT NULL UNIQUE,
+                event_id INTEGER NOT NULL UNIQUE,
+                source_ip TEXT NOT NULL,
+                attack_type TEXT NOT NULL,
+                risk_score REAL NOT NULL,
+                features TEXT NOT NULL,
+                block_type TEXT NOT NULL CHECK(block_type IN ('AUTO', 'MANUAL')),
+                block_status TEXT NOT NULL CHECK(block_status = 'SUCCESS'),
+                blocked_at TEXT NOT NULL,
+                block_reference TEXT NOT NULL UNIQUE,
+                FOREIGN KEY(alert_id) REFERENCES security_alerts(id)
+            )
+        """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS schema_migrations (
+                name TEXT PRIMARY KEY,
+                applied_at TEXT NOT NULL
+            )
+        """)
+        conn.execute("""
             CREATE TABLE IF NOT EXISTS ai_automation_settings (
                 id INTEGER PRIMARY KEY CHECK(id = 1),
                 learning_enabled INTEGER NOT NULL DEFAULT 1,
-                learning_threshold INTEGER NOT NULL DEFAULT 60,
+                learning_threshold INTEGER NOT NULL DEFAULT 5,
                 learning_window_minutes INTEGER NOT NULL DEFAULT 15,
                 auto_block_threshold INTEGER NOT NULL DEFAULT 5,
-                auto_block_duration INTEGER NOT NULL DEFAULT 600
+                auto_block_duration INTEGER NOT NULL DEFAULT 600,
+                auto_block_enabled INTEGER NOT NULL DEFAULT 0
             )
         """)
+        automation_columns = {row["name"] for row in conn.execute("PRAGMA table_info(ai_automation_settings)")}
+        if "auto_block_enabled" not in automation_columns:
+            conn.execute("ALTER TABLE ai_automation_settings ADD COLUMN auto_block_enabled INTEGER NOT NULL DEFAULT 0")
         conn.execute("INSERT OR IGNORE INTO ai_automation_settings(id) VALUES(1)")
+        threshold_migration = "blocked_learning_threshold_5"
+        if not conn.execute("SELECT 1 FROM schema_migrations WHERE name=?", (threshold_migration,)).fetchone():
+            conn.execute(
+                "UPDATE ai_automation_settings SET learning_threshold=? WHERE id=1 AND learning_threshold=60",
+                (DEFAULT_LEARNING_THRESHOLD,),
+            )
+            conn.execute(
+                "INSERT INTO schema_migrations(name, applied_at) VALUES(?, ?)",
+                (threshold_migration, datetime.now(timezone.utc).isoformat()),
+            )
 
 
 # ============================================================
@@ -235,6 +289,10 @@ class AlertInput(BaseModel):
 
     blockable: bool = True
 
+    event_id: Optional[int] = Field(default=None, ge=1)
+
+    previously_blocked: bool = False
+
 
 class FeedbackInput(BaseModel):
 
@@ -251,7 +309,7 @@ class FeedbackInput(BaseModel):
 
 class AutomationInput(BaseModel):
     learning_enabled: bool = True
-    learning_threshold: int = Field(default=60, ge=1, le=100)
+    learning_threshold: int = Field(default=DEFAULT_LEARNING_THRESHOLD, ge=1, le=100)
     learning_window_minutes: int = Field(default=15, ge=1, le=1440)
     auto_block_enabled: bool = False
     auto_block_threshold: int = Field(default=5, ge=1, le=1000)
@@ -272,6 +330,139 @@ def is_protected_ip(ip):
         or address.is_unspecified
         or address.is_multicast
     )
+
+
+def _validated_learning_payload(alert):
+    """Return the complete model payload, or log why it cannot be trained."""
+    event_id = alert["event_id"]
+    if not event_id:
+        logger.warning("Blocage réussi sans event_id: alerte=%s exclue de l’apprentissage", alert["id"])
+        return None
+    label = str(alert["attack_type"] or "").strip().upper()
+    if label == "PORTSCAN_BEHAVIOR":
+        label = "PORTSCAN"
+    if label not in LEARNING_LABELS:
+        logger.warning("Type d’attaque non pris en charge: alerte=%s label=%r", alert["id"], label)
+        return None
+    try:
+        features = alert["features"]
+        features = json.loads(features) if isinstance(features, str) else features
+        if not isinstance(features, dict):
+            raise ValueError("les caractéristiques ne sont pas un objet")
+        missing = [name for name in LEARNING_FEATURES if name not in features]
+        if missing:
+            raise ValueError("caractéristiques manquantes: " + ", ".join(missing))
+        clean = {}
+        for name in LEARNING_FEATURES:
+            if isinstance(features[name], bool) or not isinstance(features[name], (int, float)):
+                raise ValueError(f"valeur non numérique: {name}")
+            value = float(features[name])
+            if not math.isfinite(value):
+                raise ValueError(f"valeur non finie: {name}")
+            if value < 0 and not (name in {"Init_Win_bytes_forward", "Init_Win_bytes_backward"} and value == -1):
+                raise ValueError(f"valeur négative invalide: {name}")
+            clean[name] = value
+        risk_score = float(alert["risk_score"])
+        if not math.isfinite(risk_score) or not 0 <= risk_score <= 100:
+            raise ValueError("score de risque invalide")
+        source_ip = str(ip_address(alert["ip_address"]))
+        if ip_address(source_ip).version != 4:
+            raise ValueError("adresse source non IPv4")
+        return {
+            "event_id": int(event_id), "source_ip": source_ip,
+            "attack_type": label, "risk_score": risk_score,
+            "features": clean,
+        }
+    except (TypeError, ValueError, json.JSONDecodeError) as exc:
+        logger.warning("Données de blocage inexploitables: alerte=%s: %s", alert["id"], exc)
+        return None
+
+
+def _record_successful_block(alert, block_type):
+    """Record only complete, supported examples after iptables confirms the DROP rule."""
+    payload = _validated_learning_payload(alert)
+    if payload is None:
+        return False
+    blocked_at = datetime.now(timezone.utc).isoformat()
+    reference = f"sentinel-alert:{alert['id']}:event:{payload['event_id']}"
+    try:
+        with get_connection() as conn:
+            conn.execute("""
+                INSERT OR IGNORE INTO successful_blocks (
+                    alert_id, event_id, source_ip, attack_type, risk_score,
+                    features, block_type, block_status, blocked_at, block_reference
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'SUCCESS', ?, ?)
+            """, (
+                alert["id"], payload["event_id"], payload["source_ip"],
+                payload["attack_type"], payload["risk_score"],
+                json.dumps(payload["features"], allow_nan=False),
+                block_type, blocked_at, reference,
+            ))
+            inserted = conn.execute("SELECT changes()").fetchone()[0] == 1
+    except sqlite3.Error:
+        logger.exception("Blocage réel non ajouté au registre d'apprentissage: alerte=%s", alert["id"])
+        return False
+    if not inserted:
+        logger.info("Blocage déjà enregistré ou référence dupliquée: alerte=%s event=%s", alert["id"], payload["event_id"])
+    return inserted
+
+
+def _apply_automatic_block(alert_id, ip):
+    """Block only after the configured number of recent AI alerts for one IP."""
+    with get_connection() as conn:
+        alert = conn.execute(
+            "SELECT * FROM security_alerts WHERE id=? AND status='pending'",
+            (alert_id,),
+        ).fetchone()
+        if not alert:
+            return False
+        settings = conn.execute(
+            "SELECT auto_block_enabled, auto_block_threshold, auto_block_duration FROM ai_automation_settings WHERE id = 1"
+        ).fetchone()
+        if not settings or not settings["auto_block_enabled"]:
+            return False
+        attempts = conn.execute("""
+            SELECT COUNT(*) FROM security_alerts
+            WHERE ip_address = ?
+              AND blockable = 1
+              AND status IN ('pending', 'blocked')
+              AND LOWER(COALESCE(source, '')) NOT LIKE '%test%'
+              AND LOWER(COALESCE(source, '')) NOT LIKE '%demo%'
+              AND julianday(created_at) >= julianday('now', '-15 minutes')
+        """, (ip,)).fetchone()[0]
+        if attempts < settings["auto_block_threshold"] and not bool(alert["previously_blocked"]):
+            return False
+        cursor = conn.execute(
+            "UPDATE security_alerts SET status='processing' WHERE id=? AND status='pending'",
+            (alert_id,),
+        )
+        if cursor.rowcount != 1:
+            return False
+        duration = settings["auto_block_duration"]
+
+    try:
+        from firewall import firewall_engine_2
+        firewall_engine_2.bloquer_ip(ip, duration=duration, scope="both")
+        if not firewall_engine_2.verifier_blocage_ip(ip, scope="both"):
+            raise RuntimeError("iptables ne confirme pas la règle DROP pour cette IP")
+    except Exception as exc:
+        logger.exception("Blocage automatique échoué pour l'alerte %s", alert_id)
+        with get_connection() as conn:
+            conn.execute(
+                "UPDATE security_alerts SET status='pending', firewall_result=? WHERE id=? AND status='processing'",
+                ("Echec du blocage automatique : " + str(exc)[:400], alert_id),
+            )
+        return False
+
+    with get_connection() as conn:
+        conn.execute("""
+            UPDATE security_alerts
+            SET status='blocked', reviewed_at=?, reviewed_by='automatic_policy',
+                firewall_result=?
+            WHERE id=? AND status='processing'
+        """, (datetime.now(timezone.utc).isoformat(), f"Blocage automatique appliqué ({duration}s; {attempts} alertes/15 min)", alert_id))
+    _record_successful_block(dict(alert), "AUTO")
+    return True
 
 
 # ============================================================
@@ -327,9 +518,16 @@ def receive_alert(data: AlertInput):
 
     with get_connection() as conn:
 
+        settings = conn.execute(
+            "SELECT auto_block_enabled FROM ai_automation_settings WHERE id = 1"
+        ).fetchone()
+        auto_block_enabled = bool(settings and settings["auto_block_enabled"])
+        test_source = any(marker in str(data.source).lower() for marker in ("test", "demo"))
+        auto_block_requested = auto_block_enabled and not test_source
+
         # Eviter les doublons en attente pour la même IP.
-        existing = conn.execute("""
-            SELECT id
+        existing = None if auto_block_requested else conn.execute("""
+            SELECT id, previously_blocked
             FROM security_alerts
             WHERE ip_address = ?
             AND attack_type = ?
@@ -340,6 +538,13 @@ def receive_alert(data: AlertInput):
         """, (ip, data.attack_type)).fetchone()
 
         if existing:
+            if data.previously_blocked and not bool(existing["previously_blocked"]):
+                conn.execute("""
+                    UPDATE security_alerts
+                    SET previously_blocked=1,
+                        reason=COALESCE(reason, '') || ' | IP déjà bloquée auparavant'
+                    WHERE id=?
+                """, (existing["id"],))
 
             return {
                 "message": "Alerte déjà en attente",
@@ -356,12 +561,14 @@ def receive_alert(data: AlertInput):
                 reason,
                 features,
                 source,
+                event_id,
                 blockable,
+                previously_blocked,
                 status,
                 created_at
 
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)
         """, (
             ip,
             data.risk_score,
@@ -369,11 +576,23 @@ def receive_alert(data: AlertInput):
             data.reason,
             json.dumps(data.features),
             data.source,
+            data.event_id,
             int(data.blockable and not collective),
+            int(data.previously_blocked and not collective),
             now
         ))
 
         alert_id = cursor.lastrowid
+
+    if not collective and data.blockable and auto_block_requested:
+        _apply_automatic_block(alert_id, ip)
+        with get_connection() as conn:
+            state = conn.execute("SELECT status, firewall_result FROM security_alerts WHERE id=?", (alert_id,)).fetchone()
+        return {
+            "message": state["firewall_result"] or "Alerte enregistrée; blocage en attente du nombre configuré d'alertes.",
+            "id": alert_id,
+            "status": state["status"],
+        }
 
     return {
         "message": "Proposition de blocage enregistrée",
@@ -466,8 +685,6 @@ def approve_alert(alert_id: int, admin: str = "administrator"):
         label = str(row["attack_type"]).strip().upper()
         if label == "PORTSCAN_BEHAVIOR":
             label = "PORTSCAN"
-        if label not in TRAINING_LABELS - {"BENIGN"}:
-            label = "MALICIOUS"
         cursor = conn.execute(
             "UPDATE security_alerts SET status='processing' WHERE id=? AND status='pending'",
             (alert_id,),
@@ -481,18 +698,16 @@ def approve_alert(alert_id: int, admin: str = "administrator"):
                 firewall_result='approved; blocage en cours'
             WHERE id=? AND status='processing'
         """, (label, reviewed_at, admin, alert_id))
-        conn.execute("""
-            INSERT INTO learning_feedback (
-                alert_id, ip_address, predicted_label, confirmed_label,
-                features, admin, created_at, comment
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, '')
-        """, (alert_id, ip, row["attack_type"], label, row["features"], admin, reviewed_at))
+        alert_for_learning = dict(row)
 
     try:
         from firewall import firewall_engine_2
         firewall_engine_2.bloquer_ip(ip)
+        if not firewall_engine_2.verifier_blocage_ip(ip):
+            raise RuntimeError("iptables ne confirme pas la règle DROP pour cette IP")
         with get_connection() as conn:
             conn.execute("UPDATE security_alerts SET status='blocked', firewall_result='success' WHERE id=? AND status='approved'", (alert_id,))
+        _record_successful_block(alert_for_learning, "MANUAL")
         return {"message": "Adresse IP bloquée avec succès", "ip_address": ip, "status": "blocked"}
     except Exception as exc:
         with get_connection() as conn:
@@ -544,8 +759,6 @@ def reject_alert(
             label = str(row["attack_type"]).strip().upper()
             if label == "PORTSCAN_BEHAVIOR":
                 label = "PORTSCAN"
-            if label not in TRAINING_LABELS - {"BENIGN"}:
-                label = "MALICIOUS"
 
         now = datetime.now(
             timezone.utc
@@ -573,31 +786,6 @@ def reject_alert(
         if cursor.rowcount != 1:
             raise HTTPException(status_code=409, detail="Alerte déjà traitée")
 
-        conn.execute("""
-            INSERT INTO learning_feedback (
-
-                alert_id,
-                ip_address,
-                predicted_label,
-                confirmed_label,
-                features,
-                admin,
-                created_at,
-                comment
-
-            )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-        """, (
-            alert_id,
-            row["ip_address"],
-            row["attack_type"],
-            label,
-            row["features"],
-            admin,
-            now,
-            feedback.comment
-        ))
-
     return {
         "message": "Décision enregistrée",
         "confirmed_label": label,
@@ -618,12 +806,16 @@ def get_learning_feedback():
     with get_connection() as conn:
 
         rows = conn.execute("""
-            SELECT f.*, a.source, a.status AS alert_status
-            FROM learning_feedback f
-            JOIN security_alerts a ON a.id = f.alert_id
-            WHERE LOWER(COALESCE(a.source, '')) NOT LIKE '%test%'
-              AND LOWER(COALESCE(a.source, '')) NOT LIKE '%demo%'
-            ORDER BY f.id ASC
+            SELECT b.*, b.source_ip AS ip_address, a.source,
+                   a.status AS alert_status,
+                   b.attack_type AS predicted_label,
+                   b.attack_type AS confirmed_label,
+                   b.alert_id AS external_alert_id
+            FROM successful_blocks b
+            JOIN security_alerts a ON a.id = b.alert_id
+            WHERE b.block_status = 'SUCCESS'
+              AND a.status = 'blocked'
+            ORDER BY b.id ASC
         """).fetchall()
 
     result = []
@@ -642,6 +834,28 @@ def get_learning_feedback():
     return result
 
 
+@router.get(
+    "/learning/blocked-ips",
+    dependencies=[Depends(verify_api_key)]
+)
+def get_blocked_ip_history():
+    """Return block history for the parallel IP-memory path, without features."""
+    with get_connection() as conn:
+        rows = conn.execute("""
+            SELECT id AS external_alert_id, ip_address, attack_type,
+                   COALESCE(reviewed_at, created_at) AS blocked_at,
+                   firewall_result AS block_result
+            FROM security_alerts
+            WHERE status='blocked'
+              AND (
+                    LOWER(COALESCE(firewall_result, ''))='success'
+                    OR firewall_result LIKE 'Blocage automatique appliqué%'
+              )
+            ORDER BY id ASC
+        """).fetchall()
+    return [dict(row) for row in rows]
+
+
 @router.get("/automation", dependencies=[Depends(verify_api_key)])
 def get_automation_settings():
     with get_connection() as conn:
@@ -651,7 +865,7 @@ def get_automation_settings():
             "learning_enabled": bool(row["learning_enabled"]),
             "learning_threshold": row["learning_threshold"],
             "learning_window_minutes": row["learning_window_minutes"],
-            "auto_block_enabled": False,
+            "auto_block_enabled": bool(row["auto_block_enabled"]),
             "auto_block_threshold": row["auto_block_threshold"],
             "auto_block_duration": row["auto_block_duration"],
         }
@@ -660,21 +874,20 @@ def get_automation_settings():
 
 @router.put("/automation", dependencies=[Depends(verify_api_key)])
 def save_automation_settings(settings: AutomationInput):
-    if settings.auto_block_enabled:
-        raise HTTPException(status_code=400, detail="Le blocage automatique est désactivé ; approuvez une alerte pour bloquer une IP.")
     with get_connection() as conn:
         conn.execute("""
             UPDATE ai_automation_settings
             SET learning_enabled = ?, learning_threshold = ?,
                 learning_window_minutes = ?, auto_block_threshold = ?,
-                auto_block_duration = ?
+                auto_block_duration = ?, auto_block_enabled = ?
             WHERE id = 1
         """, (
             int(settings.learning_enabled), settings.learning_threshold,
             settings.learning_window_minutes, settings.auto_block_threshold,
-            settings.auto_block_duration,
+            settings.auto_block_duration, int(settings.auto_block_enabled),
         ))
-    return {"message": "Options enregistrées. Le blocage automatique reste désactivé.", "settings": get_automation_settings()["settings"]}
+    mode = "Blocage automatique activé." if settings.auto_block_enabled else "Les alertes attendent une validation administrateur avant blocage."
+    return {"message": f"Options enregistrées. {mode}", "settings": get_automation_settings()["settings"]}
 
 
 # Initialisation de la base
