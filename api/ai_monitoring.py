@@ -108,12 +108,41 @@ def get_ai_monitoring():
             WHERE f.event_id IS NULL
         """).fetchone()[0]
 
+        tables = {
+            row["name"] for row in connection.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            )
+        }
+        training = {"status": "not_instrumented", "last_run": None}
+        learning_progress = {"status": "unknown", "new_usable_examples": 0, "minimum_examples": 60}
+        if "learning_state" in tables:
+            state = {
+                row["name"]: row["value"] for row in connection.execute(
+                    "SELECT name, value FROM learning_state"
+                )
+            }
+            learning_progress = {
+                "status": state.get("service_status", "waiting"),
+                "new_usable_examples": int(state.get("new_usable_examples", 0)),
+                "minimum_examples": int(state.get("minimum_examples", 60)),
+            }
+        if "training_runs" in tables:
+            last_run = connection.execute(
+                "SELECT * FROM training_runs ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+            training = {
+                "status": last_run["status"] if last_run else "waiting",
+                "last_run": dict(last_run) if last_run else None,
+            }
+
         return {
             "success": True,
             "database": str(DB_PATH),
             "total_events": total_events,
             "validated_events": validated_events,
-            "pending_validation": pending_events
+            "pending_validation": pending_events,
+            "training": training,
+            "learning_progress": learning_progress,
         }
 
     except FileNotFoundError as error:
