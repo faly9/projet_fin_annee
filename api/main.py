@@ -8,15 +8,15 @@ L'API réutilise le moteur iptables existant.
 import io
 from pydantic import AliasChoices
 import os
+from api.ai_approval import router as ai_approval_router
 import secrets
-
 from contextlib import asynccontextmanager, redirect_stdout
 from ipaddress import IPv4Address
 from pathlib import Path
 from typing import Literal, Optional
-
 from fastapi import Depends, FastAPI, HTTPException, Security
 from fastapi.responses import FileResponse
+from api.ai_monitoring import router as ai_monitoring_router
 from fastapi.staticfiles import StaticFiles
 from fastapi.security import APIKeyHeader
 from pydantic import BaseModel, ConfigDict, Field
@@ -96,7 +96,16 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+app.include_router(
+    ai_monitoring_router,
+    prefix="/api/v1",
+    dependencies=[Depends(verifier_cle_api)]
+)
 
+app.include_router(
+    ai_approval_router,
+    prefix="/api/v1"
+)
 # =========================================================
 # 3. INTERFACE WEB
 # =========================================================
